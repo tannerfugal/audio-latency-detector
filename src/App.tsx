@@ -9,6 +9,7 @@ import { Waveform } from './components/Waveform'
 
 const previewResult =
   import.meta.env.DEV && new URLSearchParams(window.location.search).get('preview') === 'result'
+const appBaseUrl = import.meta.env.BASE_URL
 
 export function App() {
   const [status, setStatus] = useState<DisplayStatus>(previewResult ? 'result' : 'ready')
@@ -100,7 +101,7 @@ export function App() {
   return (
     <div className="app-shell">
       <header className="app-header">
-        <a className="brand" href="/" aria-label="Latency Check home">
+        <a className="brand" href={appBaseUrl} aria-label="Latency Check home">
           <BrandMark />
           <span>Latency Check</span>
         </a>

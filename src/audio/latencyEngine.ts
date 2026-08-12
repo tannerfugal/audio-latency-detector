@@ -128,7 +128,7 @@ export async function measureLatency(options: MeasurementOptions): Promise<Measu
     if (options.outputDeviceId && context.setSinkId) {
       await context.setSinkId(options.outputDeviceId)
     }
-    await context.audioWorklet.addModule('/audio-capture-processor.js')
+    await context.audioWorklet.addModule(`${import.meta.env.BASE_URL}audio-capture-processor.js`)
     await context.resume()
 
     const source = context.createMediaStreamSource(stream)
