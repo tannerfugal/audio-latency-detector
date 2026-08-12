@@ -394,8 +394,12 @@ select:focus-visible,
 }
 
 .primary-button:disabled {
-  cursor: wait;
+  cursor: not-allowed;
   background: #4778e8;
+}
+
+.primary-button.is-busy {
+  cursor: wait;
 }
 
 .primary-button svg {

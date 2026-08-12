@@ -21,7 +21,7 @@ function displayContent(
   errorMessage: string,
 ) {
   if (status === 'permission') {
-    return { value: 'Allow', unit: '', label: 'Microphone access', detail: 'Chrome will ask for permission' }
+    return { value: 'Allow', unit: '', label: 'Microphone access', detail: 'Your browser will ask for permission' }
   }
   if (status === 'measuring') {
     return { value: `${run}`, unit: 'of 3', label: 'Listening for the test tone', detail: 'Keep the room quiet' }

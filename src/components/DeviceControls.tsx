@@ -26,7 +26,7 @@ export function DeviceControls({
         type="button"
         onClick={onSelectOutput}
         disabled={disabled || !outputSelectionAvailable}
-        title={outputSelectionAvailable ? 'Choose an output device' : 'Uses the macOS default output'}
+        title={outputSelectionAvailable ? 'Choose an output device' : 'Uses the system default output'}
       >
         <SpeakerIcon className="device-icon" />
         <span className="device-kind">Output</span>

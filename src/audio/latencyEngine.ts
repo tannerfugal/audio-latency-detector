@@ -7,6 +7,7 @@ import {
   type MeasurementSummary,
 } from './dsp'
 import { microphoneConstraints } from './devices'
+import { browserAudioSupportError } from './support'
 
 const RUN_COUNT = 3
 const RUN_GAP_SECONDS = 0.7
@@ -23,6 +24,7 @@ export type MeasurementErrorCode =
   | 'permission-denied'
   | 'no-input'
   | 'device-lost'
+  | 'output-unavailable'
   | 'too-noisy'
   | 'clipping'
   | 'weak-signal'
@@ -63,7 +65,7 @@ function mapBrowserError(error: unknown): MeasurementError {
     if (error.name === 'NotAllowedError' || error.name === 'SecurityError') {
       return new MeasurementError(
         'permission-denied',
-        'Microphone access is blocked. Allow it in Chrome, then run the test again.',
+        'Microphone access is blocked. Allow it in your browser or device settings, then try again.',
       )
     }
     if (error.name === 'NotFoundError' || error.name === 'OverconstrainedError') {
@@ -75,7 +77,7 @@ function mapBrowserError(error: unknown): MeasurementError {
     if (error.name === 'NotReadableError' || error.name === 'AbortError') {
       return new MeasurementError(
         'device-lost',
-        'Chrome lost access to the audio device. Reconnect it and try again.',
+        'The browser lost access to the audio device. Reconnect it and try again.',
       )
     }
   }
@@ -107,29 +109,36 @@ function createAudioBuffer(context: AudioContext, samples: Float32Array): AudioB
 }
 
 export async function measureLatency(options: MeasurementOptions): Promise<MeasurementResult> {
-  if (!window.AudioContext || !navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
-    throw new MeasurementError(
-      'unsupported',
-      'This browser is missing required audio features. Open the app in current Chrome for macOS.',
-    )
-  }
+  const supportError = browserAudioSupportError()
+  if (supportError) throw new MeasurementError('unsupported', supportError)
 
   let context: AudioContext | null = null
   let stream: MediaStream | null = null
 
   try {
+    // Start Web Audio synchronously from the button gesture. Mobile browsers in
+    // particular may block an AudioContext that is first resumed after an
+    // asynchronous microphone permission prompt.
+    context = new AudioContext({ latencyHint: 'interactive' })
+    await context.resume()
+
     stream = await navigator.mediaDevices.getUserMedia({
       audio: microphoneConstraints(options.inputDeviceId),
     })
     const track = stream.getAudioTracks()[0]
     if (!track) throw new MeasurementError('no-input', 'No microphone input was found.')
 
-    context = new AudioContext({ latencyHint: 'interactive' })
     if (options.outputDeviceId && context.setSinkId) {
-      await context.setSinkId(options.outputDeviceId)
+      try {
+        await context.setSinkId(options.outputDeviceId)
+      } catch {
+        throw new MeasurementError(
+          'output-unavailable',
+          'The selected output is unavailable. Switch to your system default output and try again.',
+        )
+      }
     }
     await context.audioWorklet.addModule(`${import.meta.env.BASE_URL}audio-capture-processor.js`)
-    await context.resume()
 
     const source = context.createMediaStreamSource(stream)
     const processor = new AudioWorkletNode(context, 'audio-capture-processor', {
@@ -202,7 +211,7 @@ export async function measureLatency(options: MeasurementOptions): Promise<Measu
     if (matches.some((match) => match === null)) {
       throw new MeasurementError(
         'no-match',
-        'The test tone was not detected. Turn up the speakers and keep the microphone unobstructed.',
+        'The test tone was not detected. Turn up the volume, use speakers instead of headphones, and keep the microphone unobstructed.',
       )
     }
 
@@ -210,11 +219,12 @@ export async function measureLatency(options: MeasurementOptions): Promise<Measu
     if (confirmedMatches.some((match) => match.peakAmplitude < Math.max(0.015, noiseRms * 3))) {
       throw new MeasurementError(
         'weak-signal',
-        'The test tone was too quiet. Turn up the speakers and run the test again.',
+        'The test tone was too quiet. Turn up the volume, use speakers instead of headphones, and try again.',
       )
     }
 
     const summary = summarizeMeasurements(confirmedMatches, context.sampleRate)
+    const captureSettings = track.getSettings()
     const result = {
       ...summary,
       correlations: confirmedMatches.map((match) => match.correlation),
@@ -229,6 +239,11 @@ export async function measureLatency(options: MeasurementOptions): Promise<Measu
       correlations: result.correlations.map((value) => Number(value.toFixed(3))),
       latenciesMs: result.latenciesMs.map((value) => Number(value.toFixed(2))),
       spreadMs: Number(result.spreadMs.toFixed(2)),
+      captureProcessing: {
+        echoCancellation: captureSettings.echoCancellation,
+        noiseSuppression: captureSettings.noiseSuppression,
+        autoGainControl: captureSettings.autoGainControl,
+      },
     })
     return result
   } catch (error) {
