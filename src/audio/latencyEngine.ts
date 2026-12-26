@@ -2,25 +2,31 @@ import {
   findChirp,
   generateChirp,
   isClipping,
+  MAX_LATENCY_SECONDS,
   rootMeanSquare,
+  SEARCH_GUARD_SECONDS,
   summarizeMeasurements,
   type MeasurementSummary,
 } from './dsp'
 import { microphoneConstraints } from './devices'
 import { browserAudioSupportError } from './support'
+import processorUrl from './audio-capture-processor.js?url&no-inline'
 
-const RUN_COUNT = 3
-const RUN_GAP_SECONDS = 0.7
+// Unequal gaps keep very late chirps from looking like two matching short
+// delays in the following windows (e.g. 800 ms aliasing to 100 ms).
+const RUN_OFFSETS_SECONDS = [0, 0.65, 1.4]
 const LEAD_IN_SECONDS = 0.35
-const TAIL_SECONDS = 0.65
+const NOISE_WINDOW_SECONDS = 0.2
+const AUDIO_TIMEOUT_MS = 10_000
 
-interface CaptureChunk {
-  startFrame: number
-  samples: Float32Array
-}
+type CaptureMessage =
+  | { type: 'run'; run: number }
+  | { type: 'done'; samples: Float32Array }
+  | { type: 'gap' }
 
 export type MeasurementErrorCode =
   | 'unsupported'
+  | 'cancelled'
   | 'permission-denied'
   | 'no-input'
   | 'device-lost'
@@ -44,22 +50,21 @@ export class MeasurementError extends Error {
 export interface MeasurementResult extends MeasurementSummary {
   correlations: number[]
   latenciesMs: number[]
+  sampleRate: number
+  processing: string[]
   inputLabel: string
   outputLatencyMs: number | null
 }
 
 export interface MeasurementOptions {
+  signal?: AbortSignal
   inputDeviceId?: string
   outputDeviceId?: string
   onCaptureReady?: () => void
   onRun?: (run: number) => void
 }
 
-function wait(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, milliseconds))
-}
-
-function mapBrowserError(error: unknown): MeasurementError {
+export function mapBrowserError(error: unknown): MeasurementError {
   if (error instanceof MeasurementError) return error
   if (error instanceof DOMException) {
     if (error.name === 'NotAllowedError' || error.name === 'SecurityError') {
@@ -84,107 +89,145 @@ function mapBrowserError(error: unknown): MeasurementError {
   return new MeasurementError('unknown', 'The test could not finish. Check your audio devices and try again.')
 }
 
-function assembleRecording(chunks: CaptureChunk[]): {
-  samples: Float32Array
-  firstFrame: number
-} {
-  if (chunks.length === 0) {
-    throw new MeasurementError('no-match', 'No microphone audio was captured. Check the selected input.')
-  }
-
-  const firstFrame = chunks[0].startFrame
-  const finalChunk = chunks[chunks.length - 1]
-  const length = finalChunk.startFrame + finalChunk.samples.length - firstFrame
-  const samples = new Float32Array(length)
-  for (const chunk of chunks) {
-    samples.set(chunk.samples, chunk.startFrame - firstFrame)
-  }
-  return { samples, firstFrame }
+function enabledProcessing(track: MediaStreamTrack): string[] {
+  const settings = track.getSettings?.() ?? {}
+  const processing: string[] = []
+  if (settings.echoCancellation) processing.push('Echo cancellation')
+  if (settings.noiseSuppression) processing.push('Noise suppression')
+  if (settings.autoGainControl) processing.push('Automatic gain control')
+  return processing
 }
 
-function createAudioBuffer(context: AudioContext, samples: Float32Array): AudioBuffer {
-  const buffer = context.createBuffer(1, samples.length, context.sampleRate)
-  buffer.getChannelData(0).set(samples)
-  return buffer
+async function selectOutput(context: AudioContext, deviceId: string): Promise<void> {
+  const unavailable = new MeasurementError(
+    'output-unavailable',
+    'The selected output is unavailable. Switch to your system default output and try again.',
+  )
+  if (!context.setSinkId) throw unavailable
+  try {
+    await context.setSinkId(deviceId)
+  } catch {
+    throw unavailable
+  }
+}
+
+async function capture(options: MeasurementOptions) {
+  const cancelled = new MeasurementError('cancelled', 'Test cancelled.')
+  if (options.signal?.aborted) throw cancelled
+
+  // Keep resume() within the original user gesture, before the permission prompt.
+  const context = new AudioContext({ latencyHint: 'interactive' })
+  const cleanup = new AbortController()
+  const { signal } = cleanup
+  let interrupt!: (error: MeasurementError) => void
+  const interrupted = new Promise<never>((_, reject) => { interrupt = reject })
+  const lost = () => interrupt(new MeasurementError(
+    'device-lost',
+    'Audio was interrupted. Check your devices and keep this tab open during the test.',
+  ))
+  let watchdog = window.setTimeout(lost, AUDIO_TIMEOUT_MS)
+  try {
+    options.signal?.addEventListener('abort', () => interrupt(cancelled), { signal })
+    window.addEventListener('pagehide', lost, { signal })
+    document.addEventListener('visibilitychange', () => { if (document.hidden) lost() }, { signal })
+    await Promise.race([context.resume(), interrupted])
+    if (options.signal?.aborted) throw cancelled
+
+    // Permission prompts have no deadline and cannot be cancelled by the page.
+    // Always release a stream granted after the user has already cancelled.
+    window.clearTimeout(watchdog)
+    const request = navigator.mediaDevices.getUserMedia({
+      audio: microphoneConstraints(options.inputDeviceId),
+    }).then((stream) => {
+      const stop = () => stream.getTracks().forEach((track) => track.stop())
+      if (signal.aborted) stop()
+      else signal.addEventListener('abort', stop)
+      return stream
+    })
+    const stream = await Promise.race([request, interrupted])
+    watchdog = window.setTimeout(lost, AUDIO_TIMEOUT_MS)
+    const track = stream.getAudioTracks()[0]
+    if (!track) throw new MeasurementError('no-input', 'No microphone input was found.')
+    track.addEventListener('ended', lost, { signal })
+    if (track.readyState === 'ended') lost()
+
+    await Promise.race([
+      interrupted,
+      Promise.all([
+        context.audioWorklet.addModule(processorUrl).catch(() => {
+          throw new MeasurementError(
+            'unsupported',
+            'Could not load the audio test. Check your connection and reload this page.',
+          )
+        }),
+        options.outputDeviceId ? selectOutput(context, options.outputDeviceId) : undefined,
+      ]),
+    ])
+    if (context.state !== 'running') await Promise.race([context.resume(), interrupted])
+    context.addEventListener('statechange', () => { if (context.state !== 'running') lost() }, { signal })
+    track.addEventListener('mute', lost, { signal })
+
+    const { sampleRate } = context
+    const chirp = generateChirp(sampleRate)
+    const buffer = context.createBuffer(1, chirp.length, sampleRate)
+    buffer.getChannelData(0).set(chirp)
+    const output = context.createGain()
+    output.gain.value = 0.32
+    output.connect(context.destination)
+    const source = context.createMediaStreamSource(stream)
+    const firstTime = context.currentTime + LEAD_IN_SECONDS
+    const runFrames = RUN_OFFSETS_SECONDS.map((offset) =>
+      Math.round((firstTime + offset) * sampleRate),
+    )
+    const startFrame = runFrames[0] - Math.round(NOISE_WINDOW_SECONDS * sampleRate)
+    const endFrame = runFrames[runFrames.length - 1] + chirp.length
+      + Math.round(MAX_LATENCY_SECONDS * sampleRate) + Math.round(SEARCH_GUARD_SECONDS * sampleRate)
+    const processor = new AudioWorkletNode(context, 'audio-capture-processor', {
+      outputChannelCount: [1],
+      processorOptions: { startFrame, endFrame, runFrames },
+    })
+    const recording = new Promise<Float32Array>((resolve) => {
+      processor.addEventListener('processorerror', lost, { signal })
+      processor.port.onmessage = ({ data }: MessageEvent<CaptureMessage>) => {
+        if (data.type === 'run') options.onRun?.(data.run)
+        else if (data.type === 'done' && data.samples.length === endFrame - startFrame) resolve(data.samples)
+        else lost()
+      }
+      signal.addEventListener('abort', () => {
+        processor.port.onmessage = null
+        processor.port.close()
+      })
+    })
+    source.connect(processor).connect(context.destination)
+    for (const frame of runFrames) {
+      const tone = context.createBufferSource()
+      tone.buffer = buffer
+      tone.connect(output)
+      tone.start(frame / sampleRate)
+    }
+    options.onCaptureReady?.()
+    const samples = await Promise.race([recording, interrupted])
+    return {
+      samples, chirp, sampleRate,
+      offsets: runFrames.map((frame) => frame - startFrame),
+      inputLabel: track.label || 'Selected microphone',
+      processing: enabledProcessing(track),
+      outputLatencyMs: Number.isFinite(context.outputLatency) ? context.outputLatency * 1000 : null,
+    }
+  } finally {
+    window.clearTimeout(watchdog)
+    cleanup.abort()
+    // The microphone and all listeners are released before analysis starts.
+    if (context.state !== 'closed') void context.close().catch(() => {})
+  }
 }
 
 export async function measureLatency(options: MeasurementOptions): Promise<MeasurementResult> {
   const supportError = browserAudioSupportError()
   if (supportError) throw new MeasurementError('unsupported', supportError)
 
-  let context: AudioContext | null = null
-  let stream: MediaStream | null = null
-
   try {
-    // Start Web Audio synchronously from the button gesture. Mobile browsers in
-    // particular may block an AudioContext that is first resumed after an
-    // asynchronous microphone permission prompt.
-    context = new AudioContext({ latencyHint: 'interactive' })
-    await context.resume()
-
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: microphoneConstraints(options.inputDeviceId),
-    })
-    const track = stream.getAudioTracks()[0]
-    if (!track) throw new MeasurementError('no-input', 'No microphone input was found.')
-
-    if (options.outputDeviceId && context.setSinkId) {
-      try {
-        await context.setSinkId(options.outputDeviceId)
-      } catch {
-        throw new MeasurementError(
-          'output-unavailable',
-          'The selected output is unavailable. Switch to your system default output and try again.',
-        )
-      }
-    }
-    await context.audioWorklet.addModule(`${import.meta.env.BASE_URL}audio-capture-processor.js`)
-
-    const source = context.createMediaStreamSource(stream)
-    const processor = new AudioWorkletNode(context, 'audio-capture-processor', {
-      numberOfInputs: 1,
-      numberOfOutputs: 1,
-      outputChannelCount: [1],
-    })
-    const silentGain = context.createGain()
-    silentGain.gain.value = 0
-    source.connect(processor).connect(silentGain).connect(context.destination)
-
-    const chunks: CaptureChunk[] = []
-    processor.port.onmessage = (
-      event: MessageEvent<{ startFrame: number; samples: Float32Array }>,
-    ) => {
-      chunks.push(event.data)
-    }
-    processor.port.postMessage('start')
-    options.onCaptureReady?.()
-
-    const chirp = generateChirp(context.sampleRate)
-    const chirpBuffer = createAudioBuffer(context, chirp)
-    const firstStartTime = context.currentTime + LEAD_IN_SECONDS
-    const scheduledFrames: number[] = []
-
-    for (let run = 0; run < RUN_COUNT; run += 1) {
-      const startTime = firstStartTime + run * RUN_GAP_SECONDS
-      const chirpSource = context.createBufferSource()
-      const outputGain = context.createGain()
-      outputGain.gain.value = 0.32
-      chirpSource.buffer = chirpBuffer
-      chirpSource.connect(outputGain).connect(context.destination)
-      chirpSource.start(startTime)
-      scheduledFrames.push(Math.round(startTime * context.sampleRate))
-      window.setTimeout(
-        () => options.onRun?.(run + 1),
-        Math.max(0, (startTime - context.currentTime) * 1000),
-      )
-    }
-
-    const finishTime =
-      firstStartTime + (RUN_COUNT - 1) * RUN_GAP_SECONDS + chirp.length / context.sampleRate + TAIL_SECONDS
-    await wait(Math.max(0, (finishTime - context.currentTime) * 1000))
-    processor.port.postMessage('stop')
-
-    const { samples, firstFrame } = assembleRecording(chunks)
+    const { samples, chirp, offsets, sampleRate, ...details } = await capture(options)
     if (isClipping(samples)) {
       throw new MeasurementError(
         'clipping',
@@ -192,12 +235,7 @@ export async function measureLatency(options: MeasurementOptions): Promise<Measu
       )
     }
 
-    const firstScheduledRelative = scheduledFrames[0] - firstFrame
-    const noiseRms = rootMeanSquare(
-      samples,
-      Math.max(0, firstScheduledRelative - Math.round(context.sampleRate * 0.2)),
-      Math.max(0, firstScheduledRelative - Math.round(context.sampleRate * 0.03)),
-    )
+    const noiseRms = rootMeanSquare(samples, 0, offsets[0] - Math.round(sampleRate * 0.03))
     if (noiseRms > 0.08) {
       throw new MeasurementError(
         'too-noisy',
@@ -205,51 +243,35 @@ export async function measureLatency(options: MeasurementOptions): Promise<Measu
       )
     }
 
-    const matches = scheduledFrames.map((scheduledFrame) =>
-      findChirp(samples, chirp, scheduledFrame - firstFrame, context!.sampleRate),
-    )
-    if (matches.some((match) => match === null)) {
-      throw new MeasurementError(
-        'no-match',
-        'The test tone was not detected. Turn up the volume, use speakers instead of headphones, and keep the microphone unobstructed.',
-      )
-    }
-
-    const confirmedMatches = matches.filter((match) => match !== null)
-    if (confirmedMatches.some((match) => match.peakAmplitude < Math.max(0.015, noiseRms * 3))) {
+    const matches = offsets.map((offset) => {
+      const match = findChirp(samples, chirp, offset, sampleRate)
+      if (!match) {
+        throw new MeasurementError(
+          'no-match',
+          'The test tone was not detected. Check the microphone and use speakers instead of headphones.',
+        )
+      }
+      return match
+    })
+    const minimumPeak = Math.max(0.015, noiseRms * 3)
+    const audible = matches.map((match) => match.peakAmplitude >= minimumPeak)
+    if (audible.filter(Boolean).length < 2) {
       throw new MeasurementError(
         'weak-signal',
         'The test tone was too quiet. Turn up the volume, use speakers instead of headphones, and try again.',
       )
     }
 
-    const summary = summarizeMeasurements(confirmedMatches, context.sampleRate)
-    const captureSettings = track.getSettings()
-    const result = {
-      ...summary,
-      correlations: confirmedMatches.map((match) => match.correlation),
-      latenciesMs: confirmedMatches.map((match) => (match.latencyFrames / context!.sampleRate) * 1000),
-      inputLabel: track.label || 'Selected microphone',
-      outputLatencyMs:
-        typeof context.outputLatency === 'number' ? context.outputLatency * 1000 : null,
+    // A quiet chirp must not influence the estimate, even if its shape matched.
+    const candidates = matches.map((match, i) => audible[i] ? match : { ...match, correlation: 0 })
+    return {
+      ...summarizeMeasurements(candidates, sampleRate),
+      ...details,
+      sampleRate,
+      correlations: matches.map((match) => match.correlation),
+      latenciesMs: matches.map((match) => (match.latencyFrames / sampleRate) * 1000),
     }
-    console.info('[Latency Check] measurement', {
-      confidence: result.confidence,
-      consistentRuns: result.consistentRuns,
-      correlations: result.correlations.map((value) => Number(value.toFixed(3))),
-      latenciesMs: result.latenciesMs.map((value) => Number(value.toFixed(2))),
-      spreadMs: Number(result.spreadMs.toFixed(2)),
-      captureProcessing: {
-        echoCancellation: captureSettings.echoCancellation,
-        noiseSuppression: captureSettings.noiseSuppression,
-        autoGainControl: captureSettings.autoGainControl,
-      },
-    })
-    return result
   } catch (error) {
     throw mapBrowserError(error)
-  } finally {
-    stream?.getTracks().forEach((track) => track.stop())
-    if (context && context.state !== 'closed') await context.close()
   }
 }

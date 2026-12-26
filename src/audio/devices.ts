@@ -12,10 +12,18 @@ export const microphoneConstraints = (deviceId?: string): MediaTrackConstraints 
 })
 
 export function partitionAudioDevices(devices: MediaDeviceInfo[]): AudioDevices {
-  return {
-    inputs: devices.filter((device) => device.kind === 'audioinput'),
-    outputs: devices.filter((device) => device.kind === 'audiooutput'),
+  // Before permission, several devices can share the same empty ID. Neither
+  // these placeholders nor the browser's default alias is an extra choice.
+  const unique = (kind: MediaDeviceKind) => {
+    const byId = new Map<string, MediaDeviceInfo>()
+    for (const device of devices) {
+      if (device.kind === kind && device.deviceId && device.deviceId !== 'default') {
+        byId.set(device.deviceId, device)
+      }
+    }
+    return [...byId.values()]
   }
+  return { inputs: unique('audioinput'), outputs: unique('audiooutput') }
 }
 
 export async function listAudioDevices(): Promise<AudioDevices> {
@@ -23,14 +31,25 @@ export async function listAudioDevices(): Promise<AudioDevices> {
   return partitionAudioDevices(devices)
 }
 
-export function deviceLabel(device: MediaDeviceInfo | undefined, fallback: string): string {
-  return device?.label || fallback
+// A user can inspect the available routes before playing any tones. Some
+// browsers expose names only while a microphone track is open.
+export async function revealAudioDevices(signal: AbortSignal): Promise<AudioDevices> {
+  signal.throwIfAborted()
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+  const stop = () => stream.getTracks().forEach((track) => track.stop())
+  if (signal.aborted) {
+    stop()
+    throw signal.reason
+  }
+  signal.addEventListener('abort', stop, { once: true })
+  try {
+    return await listAudioDevices()
+  } finally {
+    signal.removeEventListener('abort', stop)
+    if (!signal.aborted) stop()
+  }
 }
 
 export function supportsOutputSelection(): boolean {
-  return (
-    typeof navigator.mediaDevices?.selectAudioOutput === 'function' &&
-    typeof window.AudioContext !== 'undefined' &&
-    typeof AudioContext.prototype.setSinkId === 'function'
-  )
+  return typeof window.AudioContext?.prototype.setSinkId === 'function'
 }

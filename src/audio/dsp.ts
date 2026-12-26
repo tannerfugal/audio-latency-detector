@@ -1,12 +1,14 @@
 export const CHIRP_DURATION_SECONDS = 0.08
 export const MIN_LATENCY_SECONDS = 0.005
 export const MAX_LATENCY_SECONDS = 0.5
+export const SEARCH_GUARD_SECONDS = 0.005
 
 export type Confidence = 'strong' | 'fair' | 'retry'
 
 export interface MatchResult {
   latencyFrames: number
   correlation: number
+  correlationFloor?: number
   peakAmplitude: number
 }
 
@@ -16,6 +18,8 @@ export interface MeasurementSummary {
   spreadMs: number
   minimumCorrelation: number
   consistentRuns: number
+  /** Zero-based indices of the runs included in the estimate. */
+  acceptedRuns: number[]
 }
 
 export function generateChirp(
@@ -33,38 +37,86 @@ export function generateChirp(
 
   for (let frame = 0; frame < length; frame += 1) {
     const time = frame / sampleRate
-    const phase =
-      (2 * Math.PI * startFrequency * duration * (Math.exp((time / duration) * logRatio) - 1)) /
-      logRatio
+    const cycles = logRatio === 0
+      ? startFrequency * time
+      : (startFrequency * duration * Math.expm1((time / duration) * logRatio)) / logRatio
     const fadeIn = Math.min(1, frame / fadeFrames)
     const fadeOut = Math.min(1, (length - 1 - frame) / fadeFrames)
     const envelope = Math.sin((Math.PI / 2) * Math.min(fadeIn, fadeOut)) ** 2
-    result[frame] = Math.sin(phase) * envelope
+    result[frame] = Math.sin(2 * Math.PI * cycles) * envelope
   }
 
   return result
 }
 
-function normalizedCorrelation(
-  recording: Float32Array,
-  reference: Float32Array,
-  offset: number,
-  stride = 1,
-): number {
-  let dot = 0
-  let recordingEnergy = 0
-  let referenceEnergy = 0
-
-  for (let index = 0; index < reference.length; index += stride) {
-    const recorded = recording[offset + index]
-    const expected = reference[index]
-    dot += recorded * expected
-    recordingEnergy += recorded * recorded
-    referenceEnergy += expected * expected
+// In-place radix-2 FFT. Reversing the sign computes the inverse up to a scale
+// factor of n, which we fold into correlation normalization below.
+function transform(real: Float64Array, imag: Float64Array, sign: 1 | -1) {
+  const n = real.length
+  // Put samples in bit-reversed order before the iterative butterfly passes.
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1
+    while (j & bit) {
+      j ^= bit
+      bit >>= 1
+    }
+    j |= bit
+    if (i < j) {
+      const r = real[j]
+      const im = imag[j]
+      real[j] = real[i]
+      imag[j] = imag[i]
+      real[i] = r
+      imag[i] = im
+    }
   }
 
-  const denominator = Math.sqrt(recordingEnergy * referenceEnergy)
-  return denominator > 1e-12 ? dot / denominator : 0
+  for (let half = 1; half < n; half *= 2) {
+    const angle = (sign * Math.PI) / half
+    const cos = Math.cos(angle)
+    const sin = Math.sin(angle)
+    for (let base = 0; base < n; base += 2 * half) {
+      let c = 1
+      let s = 0
+      for (let i = base; i < base + half; i++) {
+        const j = i + half
+        const r = real[j] * c - imag[j] * s
+        const im = real[j] * s + imag[j] * c
+        real[j] = real[i] - r
+        imag[j] = imag[i] - im
+        real[i] += r
+        imag[i] += im
+        const nextC = c * cos - s * sin
+        s = c * sin + s * cos
+        c = nextC
+      }
+    }
+  }
+}
+
+function dotProducts(recording: Float32Array, reference: Float32Array): Float64Array {
+  // Only non-wrapping shifts are examined, so no extra padding is needed.
+  const n = 2 ** Math.ceil(Math.log2(recording.length))
+  const real = new Float64Array(n)
+  const imag = new Float64Array(n)
+  // Transform both real signals at once as the real and imaginary channels.
+  real.set(recording)
+  imag.set(reference)
+  transform(real, imag, -1)
+  for (let i = 0; i <= n / 2; i++) {
+    // The opposite bins of a real signal are complex conjugates. Separate
+    // the two spectra, then multiply by the conjugate of the reference.
+    const mirror = (n - i) % n
+    const x = (real[i] + real[mirror]) / 2
+    const y = (imag[i] - imag[mirror]) / 2
+    const rx = (imag[i] + imag[mirror]) / 2
+    const ry = (real[mirror] - real[i]) / 2
+    real[i] = real[mirror] = x * rx + y * ry
+    imag[i] = y * rx - x * ry
+    imag[mirror] = -imag[i]
+  }
+  transform(real, imag, 1)
+  return real
 }
 
 export function findChirp(
@@ -73,41 +125,40 @@ export function findChirp(
   scheduledFrame: number,
   sampleRate: number,
 ): MatchResult | null {
-  const minimumOffset = Math.max(
-    0,
-    scheduledFrame + Math.round(MIN_LATENCY_SECONDS * sampleRate),
-  )
-  const maximumOffset = Math.min(
-    recording.length - reference.length,
-    scheduledFrame + Math.round(MAX_LATENCY_SECONDS * sampleRate),
-  )
+  const first = scheduledFrame + Math.round(MIN_LATENCY_SECONDS * sampleRate)
+  const last = scheduledFrame + Math.round(MAX_LATENCY_SECONDS * sampleRate)
+  const available = recording.length - reference.length
+  if (!reference.length || Math.min(last, available) < Math.max(0, first)) return null
 
-  if (maximumOffset <= minimumOffset) return null
+  // Include a guard on either side. Otherwise a strong chirp just outside the
+  // range can leave a convincing secondary peak inside it. Grading excludes
+  // out-of-range winners without discarding the other runs.
+  const guard = Math.round(SEARCH_GUARD_SECONDS * sampleRate)
+  const minimumOffset = Math.max(0, first - guard)
+  const maximumOffset = Math.min(available, last + guard)
 
-  // A stride of 8 aliases the upper half of our 4 kHz chirp at 48 kHz and can
-  // make the coarse pass choose a room reflection. Four remains above Nyquist.
-  const coarseStride = 4
-  let coarseOffset = minimumOffset
-  let coarseScore = -1
-
-  for (let offset = minimumOffset; offset <= maximumOffset; offset += coarseStride) {
-    const score = normalizedCorrelation(recording, reference, offset, coarseStride)
-    if (score > coarseScore) {
-      coarseScore = score
-      coarseOffset = offset
-    }
+  const segment = recording.subarray(minimumOffset, maximumOffset + reference.length)
+  const dots = dotProducts(segment, reference)
+  let referenceEnergy = 0
+  let energy = 0
+  for (let i = 0; i < reference.length; i++) {
+    referenceEnergy += reference[i] ** 2
+    energy += segment[i] ** 2
   }
 
-  const fineStart = Math.max(minimumOffset, coarseOffset - coarseStride * 2)
-  const fineEnd = Math.min(maximumOffset, coarseOffset + coarseStride * 2)
-  let bestOffset = fineStart
-  let bestScore = -1
-
-  for (let offset = fineStart; offset <= fineEnd; offset += 1) {
-    const score = normalizedCorrelation(recording, reference, offset)
+  let bestOffset = minimumOffset
+  let bestScore = 0
+  let scoreEnergy = 0
+  const count = maximumOffset - minimumOffset + 1
+  for (let i = 0; i < count; i++) {
+    if (i > 0) energy += segment[i + reference.length - 1] ** 2 - segment[i - 1] ** 2
+    // Either the speaker or the microphone may invert the waveform.
+    const scale = Math.sqrt(Math.max(0, energy) * referenceEnergy)
+    const score = scale > 1e-8 ? Math.min(1, Math.abs(dots[i]) / (dots.length * scale)) : 0
+    scoreEnergy += score * score
     if (score > bestScore) {
       bestScore = score
-      bestOffset = offset
+      bestOffset = minimumOffset + i
     }
   }
 
@@ -119,6 +170,8 @@ export function findChirp(
   return {
     latencyFrames: bestOffset - scheduledFrame,
     correlation: bestScore,
+    // A truncated search may contain just the peak and no background.
+    correlationFloor: Math.sqrt(scoreEnergy / Math.max(count, reference.length)),
     peakAmplitude,
   }
 }
@@ -156,74 +209,47 @@ export function summarizeMeasurements(
   matches: MatchResult[],
   sampleRate: number,
 ): MeasurementSummary {
-  if (matches.length !== 3) {
+  const all = matches.length === 3 ? [0, 1, 2] : []
+  const milliseconds = (frames: number) => (frames * 1000) / sampleRate
+  const spread = (runs: number[]) => {
+    const frames = runs.map((i) => matches[i].latencyFrames)
+    return frames.length ? milliseconds(Math.max(...frames) - Math.min(...frames)) : 0
+  }
+  const summarize = (confidence: Confidence, acceptedRuns: number[]): MeasurementSummary => {
+    const measured = acceptedRuns.length ? acceptedRuns : all
     return {
-      confidence: 'retry',
-      latencyMs: null,
-      spreadMs: 0,
-      minimumCorrelation: 0,
-      consistentRuns: 0,
+      confidence,
+      latencyMs: acceptedRuns.length
+        ? milliseconds(median(acceptedRuns.map((i) => matches[i].latencyFrames)))
+        : null,
+      spreadMs: spread(measured),
+      minimumCorrelation: measured.length ? Math.min(...measured.map((i) => matches[i].correlation)) : 0,
+      consistentRuns: acceptedRuns.length,
+      acceptedRuns,
     }
   }
 
-  const candidates = matches.map((match) => ({
-    correlation: match.correlation,
-    latencyMs: (match.latencyFrames / sampleRate) * 1000,
-  }))
-  const latenciesMs = candidates.map((candidate) => candidate.latencyMs)
-  const overallSpreadMs = Math.max(...latenciesMs) - Math.min(...latenciesMs)
-  const minimumCorrelation = Math.min(...candidates.map((candidate) => candidate.correlation))
-
-  // Absolute waveform correlation is reduced by speaker/mic coloration and room
-  // reflections. A 0.10 peak is still meaningfully above the expected noise
-  // maximum for an 80 ms reference when all three delays agree.
-  if (minimumCorrelation >= 0.1 && overallSpreadMs <= 8) {
-    return {
-      confidence: 'strong',
-      latencyMs: median(latenciesMs),
-      spreadMs: overallSpreadMs,
-      minimumCorrelation,
-      consistentRuns: 3,
-    }
+  // Colored noise can produce high peaks by chance. Require the peak to stand
+  // out above the RMS of the entire correlation trace as well as an absolute
+  // minimum, and independently require repeatable timing.
+  const clear = (i: number, minimum: number, multiple: number) => {
+    const { latencyFrames, correlation, correlationFloor = 0 } = matches[i]
+    return (
+      latencyFrames >= Math.round(MIN_LATENCY_SECONDS * sampleRate) &&
+      latencyFrames <= Math.round(MAX_LATENCY_SECONDS * sampleRate) &&
+      correlation >= Math.max(minimum, multiple * correlationFloor)
+    )
+  }
+  if (all.length && spread(all) <= 3 && all.every((i) => clear(i, 0.1, 7))) {
+    return summarize('strong', all)
   }
 
-  const usable = candidates.filter((candidate) => candidate.correlation >= 0.07)
-  let bestPair: typeof usable = []
-  let bestPairSpread = Number.POSITIVE_INFINITY
-  for (let first = 0; first < usable.length; first += 1) {
-    for (let second = first + 1; second < usable.length; second += 1) {
-      const pair = [usable[first], usable[second]]
-      const spread = Math.abs(pair[0].latencyMs - pair[1].latencyMs)
-      if (spread < bestPairSpread) {
-        bestPair = pair
-        bestPairSpread = spread
-      }
-    }
+  const usable = all.filter((i) => clear(i, 0.07, 5.5))
+  if (usable.length >= 2 && spread(usable) <= 8) return summarize('fair', usable)
+  if (usable.length === 3) {
+    const pairs = [[0, 1], [0, 2], [1, 2]]
+    const closest = pairs.sort((a, b) => spread(a) - spread(b))[0]
+    if (spread(closest) <= 8) return summarize('fair', closest)
   }
-
-  if (usable.length === 3 && overallSpreadMs <= 15) {
-    return {
-      confidence: 'fair',
-      latencyMs: median(latenciesMs),
-      spreadMs: overallSpreadMs,
-      minimumCorrelation,
-      consistentRuns: 3,
-    }
-  }
-  if (bestPair.length === 2 && bestPairSpread <= 15) {
-    return {
-      confidence: 'fair',
-      latencyMs: median(bestPair.map((candidate) => candidate.latencyMs)),
-      spreadMs: bestPairSpread,
-      minimumCorrelation: Math.min(...bestPair.map((candidate) => candidate.correlation)),
-      consistentRuns: 2,
-    }
-  }
-  return {
-    confidence: 'retry',
-    latencyMs: null,
-    spreadMs: overallSpreadMs,
-    minimumCorrelation,
-    consistentRuns: 0,
-  }
+  return summarize('retry', [])
 }

@@ -1,168 +1,198 @@
-import { useCallback, useEffect, useState } from 'react'
-import type { Confidence } from './audio/dsp'
-import { deviceLabel, listAudioDevices, supportsOutputSelection } from './audio/devices'
-import { measureLatency, MeasurementError } from './audio/latencyEngine'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  listAudioDevices, revealAudioDevices, supportsOutputSelection, type AudioDevices,
+} from './audio/devices'
+import { mapBrowserError, measureLatency } from './audio/latencyEngine'
 import { browserAudioSupportError } from './audio/support'
 import { DeviceControls } from './components/DeviceControls'
-import { BrandMark, LockIcon, PlayIcon } from './components/Icons'
-import { MeasurementDisplay, type DisplayStatus } from './components/MeasurementDisplay'
+import { BrandMark, LockIcon, PlayIcon, StopIcon } from './components/Icons'
+import { Help } from './components/Help'
+import { MeasurementDisplay, type TestState } from './components/MeasurementDisplay'
+import { ResultDetails } from './components/ResultDetails'
 import { Waveform } from './components/Waveform'
 
-const previewResult =
-  import.meta.env.DEV && new URLSearchParams(window.location.search).get('preview') === 'result'
-const appBaseUrl = import.meta.env.BASE_URL
-const initialSupportError = previewResult ? null : browserAudioSupportError()
+const supportError = browserAudioSupportError()
+const canRoute = supportsOutputSelection()
+
+function initialState(): TestState {
+  if (import.meta.env.DEV && new URLSearchParams(window.location.search).get('preview') === 'result') {
+    return {
+      status: 'result',
+      result: {
+        confidence: 'strong', latencyMs: 42, spreadMs: 0.5, minimumCorrelation: 0.76,
+        acceptedRuns: [0, 1, 2], consistentRuns: 3, correlations: [0.81, 0.76, 0.8],
+        latenciesMs: [41.7, 42.2, 42], sampleRate: 48000, inputLabel: 'Built-in microphone',
+        outputLatencyMs: null, processing: [],
+      },
+    }
+  }
+  return supportError
+    ? { status: 'error', message: supportError, code: 'unsupported' }
+    : { status: 'ready' }
+}
 
 export function App() {
-  const [status, setStatus] = useState<DisplayStatus>(
-    previewResult ? 'result' : initialSupportError ? 'error' : 'ready',
-  )
-  const [run, setRun] = useState(previewResult ? 3 : 0)
-  const [latencyMs, setLatencyMs] = useState<number | null>(previewResult ? 42 : null)
-  const [confidence, setConfidence] = useState<Confidence | null>(previewResult ? 'strong' : null)
-  const [consistentRuns, setConsistentRuns] = useState(previewResult ? 3 : 0)
-  const [errorMessage, setErrorMessage] = useState(initialSupportError ?? '')
-  const [inputs, setInputs] = useState<MediaDeviceInfo[]>([])
-  const [selectedInputId, setSelectedInputId] = useState('')
-  const [selectedOutput, setSelectedOutput] = useState<MediaDeviceInfo | null>(null)
-  const outputSelectionAvailable = supportsOutputSelection()
-  const isBusy = status === 'permission' || status === 'measuring'
+  const [state, setState] = useState<TestState>(initialState)
+  const [devices, setDevices] = useState<AudioDevices>({ inputs: [], outputs: [] })
+  const [input, setInput] = useState<MediaDeviceInfo | null>(null)
+  const [output, setOutput] = useState<MediaDeviceInfo | null>(null)
+  const operation = useRef<AbortController | null>(null)
+  const activeRefresh = useRef<symbol | null>(null)
+  const isBusy = state.status === 'permission' || state.status === 'measuring'
 
   const refreshDevices = useCallback(async () => {
+    const id = Symbol()
+    activeRefresh.current = id
     try {
-      const devices = await listAudioDevices()
-      setInputs(devices.inputs)
-      setSelectedInputId((current) =>
-        current && !devices.inputs.some((device) => device.deviceId === current) ? '' : current,
-      )
-      setSelectedOutput((current) =>
-        current && !devices.outputs.some((device) => device.deviceId === current.deviceId)
-          ? null
-          : current,
-      )
+      const next = await listAudioDevices()
+      if (id === activeRefresh.current) setDevices(next)
     } catch {
-      // Device labels may remain private until microphone permission is granted.
+      // Enumeration is optional. The user can still test the default route.
     }
   }, [])
 
+  const cancel = useCallback(() => {
+    if (!operation.current) return
+    operation.current.abort()
+    operation.current = null
+    setState({ status: 'ready', note: 'Canceled. No audio was saved.' })
+  }, [])
+
   useEffect(() => {
-    const initialRefresh = window.setTimeout(() => void refreshDevices(), 0)
-    navigator.mediaDevices?.addEventListener('devicechange', refreshDevices)
+    const initialRefresh = window.setTimeout(refreshDevices, 0)
+    const media = navigator.mediaDevices
+    media?.addEventListener?.('devicechange', refreshDevices)
+    window.addEventListener('pagehide', cancel)
     return () => {
       window.clearTimeout(initialRefresh)
-      navigator.mediaDevices?.removeEventListener('devicechange', refreshDevices)
+      media?.removeEventListener?.('devicechange', refreshDevices)
+      window.removeEventListener('pagehide', cancel)
+      activeRefresh.current = null
+      operation.current?.abort()
     }
-  }, [refreshDevices])
+  }, [refreshDevices, cancel])
 
-  const selectOutput = useCallback(async () => {
-    if (!navigator.mediaDevices.selectAudioOutput) return
-    try {
-      const output = await navigator.mediaDevices.selectAudioOutput(
-        selectedOutput ? { deviceId: selectedOutput.deviceId } : undefined,
-      )
-      setSelectedOutput(output)
-      await refreshDevices()
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'NotAllowedError') return
-      setErrorMessage('The output device could not be selected. Your system default will be used.')
-      setStatus('error')
-    }
-  }, [refreshDevices, selectedOutput])
+  function selectDevice(kind: 'input' | 'output', device: MediaDeviceInfo | null) {
+    if (kind === 'input') setInput(device)
+    else setOutput(device)
+    // The previous reading only describes the previous route.
+    setState({ status: 'ready' })
+  }
 
-  const runTest = useCallback(async () => {
-    setStatus('permission')
-    setRun(0)
-    setLatencyMs(null)
-    setConfidence(null)
-    setConsistentRuns(0)
-    setErrorMessage('')
+  async function start(action: 'test' | 'reveal' | 'pick') {
+    if (operation.current || supportError) return
+    const controller = new AbortController()
+    const { signal } = controller
+    operation.current = controller
+    const update = (next: TestState) => { if (!signal.aborted) setState(next) }
+    update({ status: 'permission', action })
 
     try {
-      const result = await measureLatency({
-        inputDeviceId: selectedInputId || undefined,
-        outputDeviceId: selectedOutput?.deviceId,
-        onCaptureReady: () => setStatus('measuring'),
-        onRun: setRun,
-      })
-      setLatencyMs(result.latencyMs)
-      setConfidence(result.confidence)
-      setConsistentRuns(result.consistentRuns)
-      setStatus('result')
+      if (action === 'pick') {
+        const device = await navigator.mediaDevices.selectAudioOutput!()
+        if (!signal.aborted) selectDevice('output', device.deviceId === 'default' ? null : device)
+      } else if (action === 'reveal') {
+        const next = await revealAudioDevices(signal)
+        if (signal.aborted) return
+        activeRefresh.current = null
+        setDevices(next)
+        const hasChoices = next.inputs.length > 0 || (canRoute && next.outputs.length > 0)
+        update({
+          status: 'ready',
+          note: hasChoices
+            ? 'Choose a device above, then run the test.'
+            : 'Your browser only offers the default devices. Change them in system settings.',
+        })
+      } else {
+        const result = await measureLatency({
+          signal,
+          inputDeviceId: input?.deviceId,
+          outputDeviceId: output?.deviceId,
+          onCaptureReady: () => update({ status: 'measuring', run: 0 }),
+          onRun: (run) => update({ status: 'measuring', run }),
+        })
+        update({ status: 'result', result })
+      }
     } catch (error) {
-      setErrorMessage(
-        error instanceof MeasurementError
-          ? error.message
-          : 'The test could not finish. Check your audio devices and try again.',
-      )
-      setStatus('error')
+      if (action === 'pick') {
+        const dismissed = error instanceof DOMException && ['NotAllowedError', 'AbortError'].includes(error.name)
+        update(dismissed ? state : {
+          status: 'error',
+          code: 'output-unavailable',
+          message: 'Could not switch outputs. Choose a listed device or use the system default.',
+        })
+      } else {
+        const { code, message } = mapBrowserError(error)
+        update({ status: 'error', code, message })
+      }
     } finally {
-      await refreshDevices()
+      if (!signal.aborted) {
+        operation.current = null
+        if (action === 'test') void refreshDevices()
+      }
     }
-  }, [refreshDevices, selectedInputId, selectedOutput])
+  }
 
-  const buttonLabel = initialSupportError
-    ? 'Audio test unavailable'
-    : status === 'result'
-      ? 'Run test again'
-      : status === 'error'
-        ? 'Try again'
-        : 'Run latency test'
+  const success = state.status === 'result' && state.result.latencyMs !== null
+  const buttonLabel = supportError ? 'Audio test unavailable'
+    : isBusy ? (state.status === 'permission' && state.action !== 'test' ? 'Cancel' : 'Cancel test')
+    : success ? 'Run test again'
+    : state.status === 'error' || state.status === 'result' ? 'Try again'
+    : 'Run latency test'
 
   return (
     <div className="app-shell">
       <header className="app-header">
-        <a className="brand" href={appBaseUrl} aria-label="Latency Check home">
+        <a className="brand" href={import.meta.env.BASE_URL} aria-label="Latency Check home">
           <BrandMark />
           <span>Latency Check</span>
         </a>
+        <Help />
       </header>
 
       <main className="main-content">
         <section className="intro" aria-labelledby="page-title">
           <h1 id="page-title">Measure your audio latency</h1>
-          <p>Turn up your speakers, keep the room quiet, and leave your device in its normal position.</p>
+          <p>Use speakers at a comfortable volume and keep the room quiet.</p>
         </section>
 
         <DeviceControls
-          inputs={inputs}
-          selectedInputId={selectedInputId}
-          outputLabel={deviceLabel(selectedOutput ?? undefined, 'System default output')}
-          outputSelectionAvailable={outputSelectionAvailable}
-          disabled={isBusy}
-          onInputChange={setSelectedInputId}
-          onSelectOutput={selectOutput}
+          devices={devices}
+          input={input}
+          output={output}
+          canRoute={canRoute}
+          disabled={isBusy || Boolean(supportError)}
+          onInputChange={(device) => selectDevice('input', device)}
+          onOutputChange={(device) => selectDevice('output', device)}
+          onReveal={() => void start('reveal')}
+          onPickOutput={navigator.mediaDevices?.selectAudioOutput ? () => void start('pick') : undefined}
         />
 
         <div className="measurement-stage">
           <Waveform />
-          <MeasurementDisplay
-            status={status}
-            run={run}
-            latencyMs={latencyMs}
-            confidence={confidence}
-            consistentRuns={consistentRuns}
-            errorMessage={errorMessage}
-          />
+          <MeasurementDisplay state={state} />
         </div>
 
         <button
-          className={`primary-button ${isBusy ? 'is-busy' : ''}`}
+          className={`primary-button${isBusy ? ' is-busy' : ''}`}
           type="button"
-          onClick={runTest}
-          disabled={isBusy || Boolean(initialSupportError)}
+          onClick={isBusy ? cancel : () => void start('test')}
+          disabled={Boolean(supportError)}
         >
-          {isBusy ? <span className="button-loader" aria-hidden="true" /> : <PlayIcon />}
-          <span>{isBusy ? (status === 'permission' ? 'Waiting for permission' : `Measuring · ${run} of 3`) : buttonLabel}</span>
+          {isBusy ? <StopIcon /> : !supportError && <PlayIcon />}
+          <span>{buttonLabel}</span>
         </button>
 
-        <p className="measurement-note">
-          Includes speaker, air path, microphone, and browser audio buffering.
-        </p>
-        <div className="sr-status" role="status" aria-live="polite">
-          {status === 'measuring' ? `Measurement run ${run} of 3` : null}
-          {status === 'result' && latencyMs !== null ? `Measured latency ${Math.round(latencyMs)} milliseconds` : null}
-          {status === 'error' ? errorMessage : null}
-        </div>
+        {state.status === 'result' && success ? (
+          <ResultDetails result={state.result} outputLabel={output?.label || 'System default'} />
+        ) : (
+          <p className={`measurement-note${state.status === 'error' ? ' error' : ''}`} role="status">
+            {state.status === 'error' ? state.message
+              : state.status === 'result' ? 'Move the microphone closer to the speaker and try again in a quiet room.'
+              : state.status === 'ready' && state.note ? state.note
+              : 'Measures the delay from playback to microphone capture.'}
+          </p>
+        )}
       </main>
 
       <footer className="app-footer">
